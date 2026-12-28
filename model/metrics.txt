@@ -14,4 +14,4 @@ Accuracy: 0.5139
 
     accuracy                          0.514       360
    macro avg      0.516     0.510     0.506       360
-weighted avg      0.525     0.514     0.512       360 what will this look like at 85 % accuracy
+weighted avg      0.525     0.514     0.512       360 
