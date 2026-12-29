@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import json, math, sqlite3, tempfile, subprocess
-import numpy as np, librosa, joblib
+import numpy as np, librosa, joblib, soundfile as sf, torch
+from transformers import AutoFeatureExtractor, AutoModel
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -10,7 +11,22 @@ from pydantic import BaseModel, Field
 ROOT=Path(__file__).resolve().parent
 DB=ROOT/'aasra.db'
 app=FastAPI(title='AASRA-AI Demo API',version='3.0.0',description='SIH research prototype with a RAVDESS-trained vocal-expression classifier. Not a clinical diagnosis.')
-MODEL_BUNDLE=joblib.load(ROOT/'model'/'ravdess_ser.joblib')
+W2V2_PATH=ROOT/'model'/'ravdess_ser_w2v2.joblib'
+MODEL_BUNDLE=joblib.load(W2V2_PATH if W2V2_PATH.exists() else ROOT/'model'/'ravdess_ser.joblib')
+_W2V2_FE=None
+_W2V2_MODEL=None
+_W2V2_DEVICE=torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
+
+def _get_w2v2():
+    global _W2V2_FE, _W2V2_MODEL
+    if _W2V2_MODEL is None:
+        name=MODEL_BUNDLE['backbone']
+        _W2V2_FE=AutoFeatureExtractor.from_pretrained(name)
+        m=AutoModel.from_pretrained(name, output_hidden_states=True).to(_W2V2_DEVICE)
+        if _W2V2_DEVICE.type=='mps': m=m.half()
+        m.eval()
+        _W2V2_MODEL=m
+    return _W2V2_FE, _W2V2_MODEL
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def db():
@@ -106,6 +122,39 @@ def ravdess_features(path):
     for a in (mf,de,de2,z,rms,sc,ro): parts.extend(a.mean(axis=1)); parts.extend(a.std(axis=1))
     return np.asarray(parts,dtype=np.float32)[None,:]
 
+def w2v2_features(path):
+    y, file_sr = sf.read(path, dtype='float32')
+    if y.ndim > 1: y = y.mean(axis=1)
+    if file_sr != 16000: y = librosa.resample(y, orig_sr=file_sr, target_sr=16000)
+    peak = np.max(np.abs(y))
+    if peak > 0:
+        thresh = peak * (10 ** (-30 / 20))
+        idx = np.where(np.abs(y) > thresh)[0]
+        if len(idx) > 0: y = y[max(0, idx[0] - 800):min(len(y), idx[-1] + 800)]
+    if len(y) < 4000: y = np.pad(y, (0, 4000 - len(y)))
+    y = y[:16000 * 5].astype(np.float32)
+
+    fe, model = _get_w2v2()
+    inputs = fe([y], sampling_rate=16000, return_tensors='pt', padding=True)
+    iv = inputs['input_values'].to(_W2V2_DEVICE)
+    am = inputs.get('attention_mask')
+    if am is not None: am = am.to(_W2V2_DEVICE)
+    if _W2V2_DEVICE.type == 'mps': iv = iv.half()
+    with torch.no_grad():
+        out = model(iv, attention_mask=am)
+        hs = torch.stack(out.hidden_states[-4:], dim=0).float()
+        h_avg, h_last = hs.mean(dim=0), hs[-1]
+        if am is not None and hasattr(model, '_get_feature_vector_attention_mask'):
+            mask = model._get_feature_vector_attention_mask(h_last.shape[1], am).unsqueeze(-1).float()
+        else:
+            mask = torch.ones((h_last.shape[0], h_last.shape[1], 1), device=_W2V2_DEVICE)
+        denom = mask.sum(dim=1).clamp(min=1.0)
+        m1 = (h_avg * mask).sum(dim=1) / denom
+        s1 = torch.sqrt(((h_avg - m1.unsqueeze(1)) ** 2 * mask).sum(dim=1) / denom + 1e-6)
+        m2 = (h_last * mask).sum(dim=1) / denom
+        s2 = torch.sqrt(((h_last - m2.unsqueeze(1)) ** 2 * mask).sum(dim=1) / denom + 1e-6)
+        return torch.cat([m1, s1, m2, s2], dim=-1).cpu().numpy().astype(np.float32)
+
 @app.post('/api/emotion-audio')
 async def emotion_audio(audio:UploadFile=File(...), language:str=Form('en')):
     raw=await audio.read()
@@ -114,8 +163,10 @@ async def emotion_audio(audio:UploadFile=File(...), language:str=Form('en')):
         src=Path(td)/'input.webm'; wav=Path(td)/'audio.wav'; src.write_bytes(raw)
         r=subprocess.run(['ffmpeg','-loglevel','error','-y','-i',str(src),'-ac','1','-ar','16000',str(wav)],capture_output=True)
         if r.returncode!=0: raise HTTPException(400,'Could not decode browser audio')
-        x=ravdess_features(wav)
-    model=MODEL_BUNDLE['model']; probs=model.predict_proba(x)[0]; classes=model.classes_; order=np.argsort(probs)[::-1]
+        x=w2v2_features(wav) if 'backbone' in MODEL_BUNDLE else ravdess_features(wav)
+    model=MODEL_BUNDLE['model']; probs=model.predict_proba(x)[0]
+    classes=MODEL_BUNDLE.get('labels') or model.classes_
+    order=np.argsort(probs)[::-1]
     probability={str(classes[i]):round(float(probs[i]),4) for i in order}
     top=str(classes[order[0]]); conf=float(probs[order[0]])
     # Research/demo indicator: weighted model probabilities, not a clinical risk score.
@@ -124,7 +175,9 @@ async def emotion_audio(audio:UploadFile=File(...), language:str=Form('en')):
     tier=1 if ddi<45 else 2 if ddi<70 else 3
     i=insert('analyses',{'duration_seconds':0,'language':language,'ddi':ddi,'rms':None,'zcr':None,'rms_variance':None,'tier':tier,'cadence':f'RAVDESS: {top}','created_at':now()})
     audit('ravdess_inference',{'id':i,'expression':top,'confidence':round(conf,4),'ddi':ddi})
-    return {'id':i,'model':'RAVDESS SVM (actor-disjoint test accuracy 51.4%)','expression':top,'confidence':round(conf,4),'probabilities':probability,'ddi':ddi,'tier':tier,'cadence_label':f'Vocal expression: {top.title()}','cadence_detail':f'Model confidence {conf*100:.1f}% • trained on RAVDESS acted English speech','consistency':'Dataset model inference','disclaimer':'Research/demo vocal-expression classification only. Not a diagnosis or validated distress assessment.'}
+    acc_pct=MODEL_BUNDLE.get('test_accuracy',0.5139)*100
+    model_desc=f"RAVDESS Wav2Vec2 + {MODEL_BUNDLE.get('classifier_name','LogReg')} (actor-disjoint test accuracy {acc_pct:.1f}%)" if 'backbone' in MODEL_BUNDLE else 'RAVDESS SVM (actor-disjoint test accuracy 51.4%)'
+    return {'id':i,'model':model_desc,'expression':top,'confidence':round(conf,4),'probabilities':probability,'ddi':ddi,'tier':tier,'cadence_label':f'Vocal expression: {top.title()}','cadence_detail':f'Model confidence {conf*100:.1f}% • trained on RAVDESS acted English speech','consistency':'Dataset model inference','disclaimer':'Research/demo vocal-expression classification only. Not a diagnosis or validated distress assessment.'}
 
 @app.get('/api/health')
 def health(): return {'status':'ok','version':'2.0.0','time':now()}
