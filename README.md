@@ -8,8 +8,6 @@ source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app:app --reload --reload-exclude '.venv/*'
 
-Open http://127.0.0.1:8000
-
 ## Model
 - Dataset: RAVDESS 16 kHz speech upload supplied for this project
 - Classes: neutral, calm, happy, sad, angry, fearful, disgust, surprised
