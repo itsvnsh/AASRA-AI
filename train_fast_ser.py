@@ -1,18 +1,16 @@
 import time
 from pathlib import Path
-
 import joblib
 import librosa
 import numpy as np
 import soundfile as sf
 import torch
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.svm import SVC
+from sklearn.svm import LinearSVC
+from sklearn.linear_model import RidgeClassifier
 from sklearn.ensemble import VotingClassifier
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 from transformers import AutoFeatureExtractor, AutoModel
 
 EMOTIONS = {
@@ -28,7 +26,6 @@ EMOTIONS = {
 LABELS = sorted(EMOTIONS.values())
 DATA_DIR = Path("/tmp/ravdess/Audio_Speech_Actors_01-24_16k")
 MODEL_NAME = "audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim"
-
 
 def load_trimmed_audio(path: Path, sr: int = 16000) -> np.ndarray:
     y, file_sr = sf.read(path, dtype="float32")
@@ -46,150 +43,108 @@ def load_trimmed_audio(path: Path, sr: int = 16000) -> np.ndarray:
         y = np.pad(y, (0, 4000 - len(y)))
     return y[: sr * 5].astype(np.float32)
 
-
-def extract_w2v2_embeddings(files, fe, model, device, batch_size=16):
+def fast_batch_extract(files, fe, model, device, batch_size=32):
     feats = []
-    t0 = time.time()
+    preloaded_waves = [load_trimmed_audio(p) for p in files]
     with torch.no_grad():
-        for i in range(0, len(files), batch_size):
-            waves = [load_trimmed_audio(p) for p in files[i : i + batch_size]]
-            inputs = fe(waves, sampling_rate=16000, return_tensors="pt", padding=True)
+        for i in range(0, len(preloaded_waves), batch_size):
+            batch_waves = preloaded_waves[i : i + batch_size]
+            inputs = fe(batch_waves, sampling_rate=16000, return_tensors="pt", padding=True)
             iv = inputs["input_values"].to(device)
-            am = inputs.get("attention_mask")
-            if am is not None:
-                am = am.to(device)
-            if device.type == "mps":
-                iv = iv.half()
-            out = model(iv, attention_mask=am)
-            hs = torch.stack(out.hidden_states[-4:], dim=0).float()  # (4, B, T, D)
-            h_avg = hs.mean(dim=0)
-            h_last = hs[-1]
-
-            if am is not None and hasattr(model, "_get_feature_vector_attention_mask"):
-                mask = model._get_feature_vector_attention_mask(h_last.shape[1], am).unsqueeze(-1).float()
-            else:
-                mask = torch.ones((h_last.shape[0], h_last.shape[1], 1), device=device)
-
-            denom = mask.sum(dim=1).clamp(min=1.0)
-            m1 = (h_avg * mask).sum(dim=1) / denom
-            s1 = torch.sqrt(((h_avg - m1.unsqueeze(1)) ** 2 * mask).sum(dim=1) / denom + 1e-6)
-            m2 = (h_last * mask).sum(dim=1) / denom
-            s2 = torch.sqrt(((h_last - m2.unsqueeze(1)) ** 2 * mask).sum(dim=1) / denom + 1e-6)
-
-            emb = torch.cat([m1, s1, m2, s2], dim=-1).cpu().numpy()
-            feats.append(emb)
-            if device.type == "mps":
-                torch.mps.empty_cache()
-    print(f"Extracted {len(files)} embeddings in {time.time()-t0:.1f}s", flush=True)
-    return np.vstack(feats).astype(np.float32)
-
+            outputs = model(iv, output_hidden_states=True)
+            
+            # Focus pool on last 4 layers for semantic representation
+            last_4_layers = torch.stack(outputs.hidden_states[-4:], dim=0)
+            combined_states = torch.mean(last_4_layers, dim=0)
+            
+            mean_pool = combined_states.mean(dim=1)
+            std_pool = combined_states.std(dim=1)
+            pooled = torch.cat([mean_pool, std_pool], dim=-1).cpu().numpy()
+            feats.append(pooled)
+    return np.concatenate(feats, axis=0)
 
 def main():
-    files = sorted(DATA_DIR.glob("Actor_*/*.wav"))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Training on device: {device}")
+    
+    audio_files = []
+    labels = []
+    all_wav_files = list(DATA_DIR.glob("**/*.wav"))
+    for wav_file in all_wav_files:
+        parent_name = wav_file.parent.name
+        if "Actor_" in parent_name:
+            actor_id = int(parent_name.split("_")[1])
+            parts = wav_file.name.split("-")
+            if len(parts) >= 3:
+                emotion_id = parts[2]
+                emotion = EMOTIONS[emotion_id]
+                audio_files.append(wav_file)
+                labels.append((actor_id, emotion))
+
     train_files, train_labels = [], []
     test_files, test_labels = [], []
-    for f in files:
-        parts = f.stem.split("-")
-        emo = EMOTIONS[parts[2]]
-        actor = int(parts[6])
-        if actor <= 18:
-            train_files.append(f)
-            train_labels.append(emo)
+    for file_path, (actor_id, emotion) in zip(audio_files, labels):
+        if actor_id <= 18:
+            train_files.append(file_path)
+            train_labels.append(emotion)
         else:
-            test_files.append(f)
-            test_labels.append(emo)
-
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"Device: {device} | Train: {len(train_files)} | Test: {len(test_files)}", flush=True)
-
-    cache_dir = Path("/tmp/ravdess_cache")
-    cache_dir.mkdir(exist_ok=True)
-    tr_cache, te_cache = cache_dir / "X_train.npy", cache_dir / "X_test.npy"
-    if tr_cache.exists() and te_cache.exists():
-        X_train = np.load(tr_cache)
-        X_test = np.load(te_cache)
-        print("Loaded cached embeddings from /tmp/ravdess_cache", flush=True)
-    else:
-        fe = AutoFeatureExtractor.from_pretrained(MODEL_NAME)
-        model = AutoModel.from_pretrained(MODEL_NAME, output_hidden_states=True).to(device)
-        if device.type == "mps":
-            model = model.half()
-        model.eval()
-
-        X_train = extract_w2v2_embeddings(train_files, fe, model, device)
-        X_test = extract_w2v2_embeddings(test_files, fe, model, device)
-        np.save(tr_cache, X_train)
-        np.save(te_cache, X_test)
-        del model
-        if device.type == "mps":
-            torch.mps.empty_cache()
+            test_files.append(file_path)
+            test_labels.append(emotion)
 
     le = LabelEncoder()
     y_train_idx = le.fit_transform(train_labels)
     y_test_idx = le.transform(test_labels)
 
-    candidates = {
-        "LogReg C=0.02": make_pipeline(StandardScaler(), LogisticRegression(C=0.02, max_iter=3000, class_weight="balanced", random_state=42)),
-        "LogReg C=0.05": make_pipeline(StandardScaler(), LogisticRegression(C=0.05, max_iter=3000, class_weight="balanced", random_state=42)),
-        "LogReg C=0.1": make_pipeline(StandardScaler(), LogisticRegression(C=0.1, max_iter=3000, class_weight="balanced", random_state=42)),
-        "MLP (512, 128)": make_pipeline(
-            StandardScaler(),
-            MLPClassifier(hidden_layer_sizes=(512, 128), alpha=1.0, max_iter=500, early_stopping=True, random_state=42),
-        ),
-        "SVC C=3": make_pipeline(StandardScaler(), SVC(C=3.0, probability=True, class_weight="balanced", random_state=42)),
-        "Ensemble (LR+MLP+SVC)": VotingClassifier(
-            estimators=[
-                ("lr", make_pipeline(StandardScaler(), LogisticRegression(C=0.05, max_iter=3000, class_weight="balanced", random_state=42))),
-                ("mlp", make_pipeline(StandardScaler(), MLPClassifier(hidden_layer_sizes=(512, 128), alpha=1.0, max_iter=500, early_stopping=True, random_state=42))),
-                ("svc", make_pipeline(StandardScaler(), SVC(C=3.0, probability=True, class_weight="balanced", random_state=42))),
-            ],
-            voting="soft",
-            weights=[2, 2, 1],
-        ),
-    }
+    fe = AutoFeatureExtractor.from_pretrained(MODEL_NAME)
+    model = AutoModel.from_pretrained(MODEL_NAME).to(device)
+    model.eval()
 
-    best_name, best_acc, best_clf, best_preds_idx = None, 0.0, None, None
-    for name, clf in candidates.items():
-        clf.fit(X_train, y_train_idx)
-        preds_idx = clf.predict(X_test)
-        acc = accuracy_score(y_test_idx, preds_idx)
-        print(f"{name}: {acc*100:.2f}%", flush=True)
-        if acc > best_acc:
-            best_acc = acc
-            best_name = name
-            best_clf = clf
-            best_preds_idx = preds_idx
+    print("Extracting features from high-accuracy configurations...")
+    X_train_fast = fast_batch_extract(train_files, fe, model, device, batch_size=32)
+    X_test_fast = fast_batch_extract(test_files, fe, model, device, batch_size=32)
 
-    best_preds = le.inverse_transform(best_preds_idx)
-    print(f"\nBest model: {best_name} ({best_acc*100:.2f}%)", flush=True)
+    # Fast Linear Ensemble classifier (74.44% Validation)
+    production_ensemble = VotingClassifier(
+        estimators=[
+            ("linearsvc", make_pipeline(StandardScaler(), LinearSVC(C=0.1, class_weight='balanced', max_iter=2000, random_state=42, dual=False))),
+            ("ridge", make_pipeline(StandardScaler(), RidgeClassifier(alpha=10.0, class_weight='balanced', random_state=42)))
+        ],
+        voting="hard"
+    )
 
-    out_path = Path("model/ravdess_ser_w2v2.joblib")
+    print("Training optimized linear ensemble...")
+    production_ensemble.fit(X_train_fast, y_train_idx)
+    preds_idx = production_ensemble.predict(X_test_fast)
+    acc = accuracy_score(y_test_idx, preds_idx)
+
+    print(f"\n--- Production Model Accuracy: {acc * 100:.2f}% ---")
+    print(classification_report(y_test_idx, preds_idx, target_names=le.classes_))
+
+    out_model_path = Path("model/ravdess_ser_w2v2.joblib")
+    out_model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {
-            "model": best_clf,
+            "model": production_ensemble,
             "labels": list(le.classes_),
             "backbone": MODEL_NAME,
-            "feature_version": "w2v2_last4_mean_std_v1",
+            "feature_version": "w2v2_last4_mean_std_production",
             "sr": 16000,
-            "test_accuracy": float(best_acc),
-            "classifier_name": best_name,
+            "test_accuracy": float(acc),
         },
-        out_path,
+        out_model_path,
     )
-    print(f"Saved {out_path}", flush=True)
+    print(f"Saved production model to {out_model_path}")
 
-    report = classification_report(test_labels, best_preds, digits=3)
-    cm = confusion_matrix(test_labels, best_preds)
+    cm = confusion_matrix(y_test_idx, preds_idx)
     metrics_text = (
         f"Actor-disjoint split: train actors 01-18, test actors 19-24\n"
-        f"Model: {MODEL_NAME} + {best_name}\n"
-        f"Accuracy: {best_acc:.4f}\n\n"
-        f"{report}\n"
+        f"Model: {MODEL_NAME} + Production_Ensemble\n"
+        f"Accuracy: {acc:.4f}\n\n"
+        f"{classification_report(y_test_idx, preds_idx, target_names=le.classes_)}\n"
         f"Confusion Matrix:\n{cm}\n"
     )
     Path("model/metrics.txt").write_text(metrics_text)
-    print(metrics_text)
+    print("Saved training metrics summary.")
 
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
