@@ -12,7 +12,7 @@ ROOT=Path(__file__).resolve().parent
 DB=ROOT/'aasra.db'
 app=FastAPI(title='AASRA-AI Demo API',version='3.0.0',description='SIH research prototype with a RAVDESS-trained vocal-expression classifier. Not a clinical diagnosis.')
 W2V2_PATH=ROOT/'model'/'ravdess_ser_w2v2.joblib'
-MODEL_BUNDLE=joblib.load(W2V2_PATH if W2V2_PATH.exists() else ROOT/'model'/'ravdess_ser.joblib')
+MODEL_BUNDLE=joblib.load(W2V2_PATH)
 _W2V2_FE=None
 _W2V2_MODEL=None
 _W2V2_DEVICE=torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
@@ -108,20 +108,6 @@ def acoustic(a:Analysis):
 
 
 
-def ravdess_features(path):
-    y,sr=librosa.load(path,sr=16000,mono=True)
-    y,_=librosa.effects.trim(y,top_db=30)
-    if len(y)<400: y=np.pad(y,(0,400-len(y)))
-    mf=librosa.feature.mfcc(y=y,sr=sr,n_mfcc=20,n_fft=512,hop_length=160)
-    de=librosa.feature.delta(mf); de2=librosa.feature.delta(mf,order=2)
-    z=librosa.feature.zero_crossing_rate(y,frame_length=400,hop_length=160)
-    rms=librosa.feature.rms(y=y,frame_length=400,hop_length=160)
-    sc=librosa.feature.spectral_centroid(y=y,sr=sr,n_fft=512,hop_length=160)
-    ro=librosa.feature.spectral_rolloff(y=y,sr=sr,n_fft=512,hop_length=160)
-    parts=[]
-    for a in (mf,de,de2,z,rms,sc,ro): parts.extend(a.mean(axis=1)); parts.extend(a.std(axis=1))
-    return np.asarray(parts,dtype=np.float32)[None,:]
-
 def w2v2_features(path):
     y, file_sr = sf.read(path, dtype='float32')
     if y.ndim > 1: y = y.mean(axis=1)
@@ -163,7 +149,7 @@ async def emotion_audio(audio:UploadFile=File(...), language:str=Form('en')):
         src=Path(td)/'input.webm'; wav=Path(td)/'audio.wav'; src.write_bytes(raw)
         r=subprocess.run(['ffmpeg','-loglevel','error','-y','-i',str(src),'-ac','1','-ar','16000',str(wav)],capture_output=True)
         if r.returncode!=0: raise HTTPException(400,'Could not decode browser audio')
-        x=w2v2_features(wav) if 'backbone' in MODEL_BUNDLE else ravdess_features(wav)
+        x=w2v2_features(wav)
     model=MODEL_BUNDLE['model']; probs=model.predict_proba(x)[0]
     classes=MODEL_BUNDLE.get('labels') or model.classes_
     order=np.argsort(probs)[::-1]
@@ -175,8 +161,8 @@ async def emotion_audio(audio:UploadFile=File(...), language:str=Form('en')):
     tier=1 if ddi<45 else 2 if ddi<70 else 3
     i=insert('analyses',{'duration_seconds':0,'language':language,'ddi':ddi,'rms':None,'zcr':None,'rms_variance':None,'tier':tier,'cadence':f'RAVDESS: {top}','created_at':now()})
     audit('ravdess_inference',{'id':i,'expression':top,'confidence':round(conf,4),'ddi':ddi})
-    acc_pct=MODEL_BUNDLE.get('test_accuracy',0.5139)*100
-    model_desc=f"RAVDESS Wav2Vec2 + {MODEL_BUNDLE.get('classifier_name','LogReg')} (actor-disjoint test accuracy {acc_pct:.1f}%)" if 'backbone' in MODEL_BUNDLE else 'RAVDESS SVM (actor-disjoint test accuracy 51.4%)'
+    acc_pct=MODEL_BUNDLE.get('test_accuracy',0.7583)*100
+    model_desc=f"RAVDESS Wav2Vec2 + {MODEL_BUNDLE.get('classifier_name','LogReg')} (actor-disjoint test accuracy {acc_pct:.1f}%)"
     return {'id':i,'model':model_desc,'expression':top,'confidence':round(conf,4),'probabilities':probability,'ddi':ddi,'tier':tier,'cadence_label':f'Vocal expression: {top.title()}','cadence_detail':f'Model confidence {conf*100:.1f}% • trained on RAVDESS acted English speech','consistency':'Dataset model inference','disclaimer':'Research/demo vocal-expression classification only. Not a diagnosis or validated distress assessment.'}
 
 @app.get('/api/health')
